@@ -20,6 +20,7 @@ import pytest
 import run_agent
 from run_agent import AIAgent
 from agent.error_classifier import FailoverReason
+from agent.observability import get_observer_manager
 from agent.prompt_builder import DEFAULT_AGENT_IDENTITY
 
 
@@ -236,6 +237,14 @@ def _mock_response(
     else:
         resp.usage = None
     return resp
+
+
+class _RecordingObserver:
+    def __init__(self):
+        self.events = []
+
+    def on_event(self, event_type, payload):
+        self.events.append((event_type, payload))
 
 
 # ===================================================================
@@ -1645,6 +1654,43 @@ class TestRunConversation:
         assert all(call["session_id"] == agent.session_id for call in pre_request_calls)
         assert all("message_count" in c and "messages" not in c for c in pre_request_calls)
         assert all("usage" in c and "response" not in c for c in post_request_calls)
+
+    def test_observer_receives_trace_llm_and_tool_events(self, agent):
+        self._setup_agent(agent)
+        observer = _RecordingObserver()
+        get_observer_manager().clear()
+        get_observer_manager().register(observer)
+
+        tc = _mock_tool_call(name="web_search", arguments='{"query":"x"}', call_id="call_search")
+        resp1 = _mock_response(content="", finish_reason="tool_calls", tool_calls=[tc])
+        resp2 = _mock_response(content="Done searching", finish_reason="stop")
+        agent.client.chat.completions.create.side_effect = [resp1, resp2]
+
+        try:
+            with (
+                patch("run_agent.handle_function_call", return_value='{"ok": true}'),
+                patch.object(agent, "_persist_session"),
+                patch.object(agent, "_save_trajectory"),
+                patch.object(agent, "_cleanup_task_resources"),
+            ):
+                result = agent.run_conversation("search something")
+        finally:
+            get_observer_manager().clear()
+
+        assert result["final_response"] == "Done searching"
+        event_types = [event_type for event_type, _ in observer.events]
+        assert "trace_start" in event_types
+        assert "trace_end" in event_types
+        assert event_types.count("span_start") >= 3  # two LLM calls + one tool call
+        assert event_types.count("span_end") >= 3
+
+        tool_starts = [
+            payload for event_type, payload in observer.events
+            if event_type == "span_start" and payload.get("span_type") == "tool_call"
+        ]
+        assert tool_starts
+        assert tool_starts[0]["name"] == "web_search"
+        assert tool_starts[0]["metadata"]["tool_call_id"] == "call_search"
 
     def test_interrupt_breaks_loop(self, agent):
         self._setup_agent(agent)

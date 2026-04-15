@@ -23,6 +23,12 @@ Tool registration
 -----------------
 ``PluginContext.register_tool()`` delegates to ``tools.registry.register()``
 so plugin-defined tools appear alongside the built-in tools.
+
+Observer registration
+---------------------
+``PluginContext.register_observer()`` registers third-party observability
+observers. Observers receive best-effort agent lifecycle events and must not
+mutate prompts or messages.
 """
 
 from __future__ import annotations
@@ -231,6 +237,24 @@ class PluginContext:
             )
         self._manager._hooks.setdefault(hook_name, []).append(callback)
         logger.debug("Plugin %s registered hook: %s", self.manifest.name, hook_name)
+
+    # -- observer registration ---------------------------------------------
+
+    def register_observer(self, observer: Any) -> None:
+        """Register a third-party observability observer.
+
+        The observer may implement ``on_event(event_type, payload)`` or
+        event-specific methods such as ``on_trace_start(**payload)``.
+        Observer failures are isolated by ``agent.observability``.
+        """
+        from agent.observability import register_observer
+
+        register_observer(observer)
+        logger.debug(
+            "Plugin %s registered observer: %s",
+            self.manifest.name,
+            observer.__class__.__name__,
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -96,6 +96,7 @@ from agent.subdirectory_hints import SubdirectoryHintTracker
 from agent.prompt_caching import apply_anthropic_cache_control
 from agent.prompt_builder import build_skills_system_prompt, build_context_files_prompt, load_soul_md, TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, DEVELOPER_ROLE_MODELS, GOOGLE_MODEL_OPERATIONAL_GUIDANCE, OPENAI_MODEL_EXECUTION_GUIDANCE
 from agent.usage_pricing import estimate_usage_cost, normalize_usage
+from agent.observability import get_observer_manager, make_observation_id
 from agent.display import (
     KawaiiSpinner, build_tool_preview as _build_tool_preview,
     get_cute_tool_message as _get_cute_tool_message_impl,
@@ -1042,7 +1043,7 @@ class AIAgent:
             timestamp_str = self.session_start.strftime("%Y%m%d_%H%M%S")
             short_uuid = uuid.uuid4().hex[:6]
             self.session_id = f"{timestamp_str}_{short_uuid}"
-        
+
         # Session logs go into ~/.hermes/sessions/ alongside gateway sessions
         hermes_home = get_hermes_home()
         self.logs_dir = hermes_home / "sessions"
@@ -2462,6 +2463,40 @@ class AIAgent:
         summary["prompt_tokens"] = cu.prompt_tokens
         summary["total_tokens"] = cu.total_tokens
         return summary
+
+    def _observation_base(self, effective_task_id: str = None) -> Dict[str, Any]:
+        """Common metadata attached to observer events."""
+        return {
+            "session_id": self.session_id or "",
+            "task_id": effective_task_id or "",
+            "platform": self.platform or "",
+            "model": self.model,
+            "provider": self.provider,
+            "base_url": self.base_url,
+            "api_mode": self.api_mode,
+        }
+
+    def _observe(self, event_type: str, effective_task_id: str = None, **payload: Any) -> None:
+        """Emit a best-effort observer event."""
+        try:
+            merged = self._observation_base(effective_task_id)
+            merged.update(payload)
+            get_observer_manager().emit(event_type, **merged)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _safe_jsonish(value: Any, limit: int = 20000) -> Any:
+        """Return an observer-friendly value with bounded string size."""
+        if isinstance(value, str):
+            if len(value) <= limit:
+                return value
+            return value[:limit] + f"... [truncated {len(value) - limit} chars]"
+        if isinstance(value, dict):
+            return {str(k): AIAgent._safe_jsonish(v, limit=limit) for k, v in value.items()}
+        if isinstance(value, list):
+            return [AIAgent._safe_jsonish(v, limit=limit) for v in value]
+        return value
 
     def _dump_api_request_debug(
         self,
@@ -6529,7 +6564,20 @@ class AIAgent:
 
         def _run_tool(index, tool_call, function_name, function_args):
             """Worker function executed in a thread."""
+            span_id = make_observation_id("span")
+            trace_id = getattr(self, "_current_observation_trace_id", None)
             start = time.time()
+            self._observe(
+                "span_start",
+                effective_task_id,
+                trace_id=trace_id,
+                span_id=span_id,
+                parent_span_id=None,
+                name=function_name,
+                span_type="tool_call",
+                input=self._safe_jsonish(function_args),
+                metadata={"tool_call_id": getattr(tool_call, "id", "")},
+            )
             try:
                 result = self._invoke_tool(function_name, function_args, effective_task_id, tool_call.id)
             except Exception as tool_error:
@@ -6537,6 +6585,15 @@ class AIAgent:
                 logger.error("_invoke_tool raised for %s: %s", function_name, tool_error, exc_info=True)
             duration = time.time() - start
             is_error, _ = _detect_tool_failure(function_name, result)
+            self._observe(
+                "span_end",
+                effective_task_id,
+                trace_id=trace_id,
+                span_id=span_id,
+                status="error" if is_error else "completed",
+                output={"content": self._safe_jsonish(result), "content_chars": len(result)},
+                latency_ms=int(duration * 1000),
+            )
             if is_error:
                 logger.info("tool %s failed (%.2fs): %s", function_name, duration, result[:200])
             else:
@@ -6743,6 +6800,19 @@ class AIAgent:
                     pass  # never block tool execution
 
             tool_start_time = time.time()
+            tool_observation_span_id = make_observation_id("span")
+            tool_observation_trace_id = getattr(self, "_current_observation_trace_id", None)
+            self._observe(
+                "span_start",
+                effective_task_id,
+                trace_id=tool_observation_trace_id,
+                span_id=tool_observation_span_id,
+                parent_span_id=None,
+                name=function_name,
+                span_type="tool_call",
+                input=self._safe_jsonish(function_args),
+                metadata={"tool_call_id": getattr(tool_call, "id", "")},
+            )
 
             if function_name == "todo":
                 from tools.todo_tool import todo_tool as _todo_tool
@@ -6896,6 +6966,18 @@ class AIAgent:
             # Log tool errors to the persistent error log so [error] tags
             # in the UI always have a corresponding detailed entry on disk.
             _is_error_result, _ = _detect_tool_failure(function_name, function_result)
+            self._observe(
+                "span_end",
+                effective_task_id,
+                trace_id=tool_observation_trace_id,
+                span_id=tool_observation_span_id,
+                status="error" if _is_error_result else "completed",
+                output={
+                    "content": self._safe_jsonish(function_result),
+                    "content_chars": len(function_result),
+                },
+                latency_ms=int(tool_duration * 1000),
+            )
             if _is_error_result:
                 logger.warning("Tool %s returned error (%.2fs): %s", function_name, tool_duration, result_preview)
             else:
@@ -7389,6 +7471,16 @@ class AIAgent:
                     )
                 except Exception as exc:
                     logger.warning("on_session_start hook failed: %s", exc)
+                self._observe(
+                    "session_start",
+                    effective_task_id,
+                    user_id=self._user_id,
+                    parent_session_id=self._parent_session_id,
+                    metadata={
+                        "agent": "hermes",
+                        "is_first_turn": not bool(conversation_history),
+                    },
+                )
 
                 # Store the system prompt snapshot in SQLite
                 if self._session_db:
@@ -7502,6 +7594,20 @@ class AIAgent:
         truncated_response_prefix = ""
         compression_attempts = 0
         _turn_exit_reason = "unknown"  # Diagnostic: why the loop ended
+        observation_trace_id = make_observation_id("trace")
+        turn_start_time = time.time()
+        self._current_observation_trace_id = observation_trace_id
+        self._observe(
+            "trace_start",
+            effective_task_id,
+            trace_id=observation_trace_id,
+            name="hermes.run_conversation",
+            input={"message": self._safe_jsonish(original_user_message)},
+            metadata={
+                "conversation_history_count": len(conversation_history or []),
+                "max_iterations": self.max_iterations,
+            },
+        )
         
         # Clear any stale interrupt state at start
         self.clear_interrupt()
@@ -7710,10 +7816,30 @@ class AIAgent:
             response = None  # Guard against UnboundLocalError if all retries fail
 
             while retry_count < max_retries:
+                llm_span_id = make_observation_id("span")
+                llm_span_start = time.time()
                 try:
                     api_kwargs = self._build_api_kwargs(api_messages)
                     if self.api_mode == "codex_responses":
                         api_kwargs = self._preflight_codex_api_kwargs(api_kwargs, allow_stream=False)
+
+                    self._observe(
+                        "span_start",
+                        effective_task_id,
+                        trace_id=observation_trace_id,
+                        span_id=llm_span_id,
+                        name="hermes.llm_call",
+                        span_type="llm_call",
+                        model=self.model,
+                        provider=self.provider,
+                        input={
+                            "message_count": len(api_messages),
+                            "tool_count": len(self.tools or []),
+                            "approx_input_tokens": approx_tokens,
+                            "request_char_count": total_chars,
+                            "max_tokens": self.max_tokens,
+                        },
+                    )
 
                     try:
                         from hermes_cli.plugins import invoke_hook as _invoke_hook
@@ -7852,6 +7978,16 @@ class AIAgent:
                                 error_details.append("response.choices is empty")
 
                     if response_invalid:
+                        self._observe(
+                            "span_end",
+                            effective_task_id,
+                            trace_id=observation_trace_id,
+                            span_id=llm_span_id,
+                            status="error",
+                            status_message="Invalid API response: " + ", ".join(error_details),
+                            latency_ms=int((time.time() - llm_span_start) * 1000),
+                            output={"error_details": error_details},
+                        )
                         # Stop spinner before printing error messages
                         if thinking_spinner:
                             thinking_spinner.stop("(´;ω;`) oops, retrying...")
@@ -8227,11 +8363,34 @@ class AIAgent:
                             if not self.quiet_mode:
                                 self._vprint(f"{self.log_prefix}   💾 Cache: {cached:,}/{prompt:,} tokens ({hit_pct:.0f}% hit, {written:,} written)")
                     
+                    self._observe(
+                        "span_end",
+                        effective_task_id,
+                        trace_id=observation_trace_id,
+                        span_id=llm_span_id,
+                        status="completed",
+                        output={
+                            "finish_reason": finish_reason,
+                            "response_model": getattr(response, "model", None),
+                        },
+                        usage=self._usage_summary_for_api_request_hook(response),
+                        latency_ms=int(api_duration * 1000),
+                    )
+
                     has_retried_429 = False  # Reset on success
                     self._touch_activity(f"API call #{api_call_count} completed")
                     break  # Success, exit retry loop
 
                 except InterruptedError:
+                    self._observe(
+                        "span_end",
+                        effective_task_id,
+                        trace_id=observation_trace_id,
+                        span_id=llm_span_id,
+                        status="error",
+                        status_message="Interrupted during API call",
+                        latency_ms=int((time.time() - llm_span_start) * 1000),
+                    )
                     if thinking_spinner:
                         thinking_spinner.stop("")
                         thinking_spinner = None
@@ -8245,6 +8404,16 @@ class AIAgent:
                     break
 
                 except Exception as api_error:
+                    self._observe(
+                        "span_end",
+                        effective_task_id,
+                        trace_id=observation_trace_id,
+                        span_id=llm_span_id,
+                        status="error",
+                        status_message=self._summarize_api_error(api_error),
+                        latency_ms=int((time.time() - llm_span_start) * 1000),
+                        output={"error_type": type(api_error).__name__},
+                    )
                     # Stop spinner before printing error messages
                     if thinking_spinner:
                         thinking_spinner.stop("(╥_╥) error, retrying...")
@@ -9713,6 +9882,20 @@ class AIAgent:
             "cost_status": self.session_cost_status,
             "cost_source": self.session_cost_source,
         }
+        self._observe(
+            "trace_end",
+            effective_task_id,
+            trace_id=observation_trace_id,
+            status="completed" if completed and not interrupted else "interrupted" if interrupted else "error",
+            output={"response": self._safe_jsonish(final_response or "")},
+            total_tokens=self.session_total_tokens,
+            total_cost=self.session_estimated_cost_usd,
+            total_latency_ms=int((time.time() - turn_start_time) * 1000),
+            metadata={
+                "api_calls": api_call_count,
+                "turn_exit_reason": _turn_exit_reason,
+            },
+        )
         self._response_was_previewed = False
         
         # Include interrupt message if one triggered the interrupt
@@ -9777,6 +9960,7 @@ class AIAgent:
             )
         except Exception as exc:
             logger.warning("on_session_end hook failed: %s", exc)
+        self._current_observation_trace_id = None
 
         return result
 

@@ -22,6 +22,7 @@ from hermes_cli.plugins import (
     discover_plugins,
     invoke_hook,
 )
+from agent.observability import get_observer_manager
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -214,6 +215,33 @@ class TestPluginHooks:
 
         # Should not raise
         mgr.invoke_hook("pre_tool_call", tool_name="test", args={}, task_id="t1")
+
+    def test_register_observer(self, tmp_path, monkeypatch):
+        """Plugins can register generic observability observers."""
+        get_observer_manager().clear()
+        plugins_dir = tmp_path / "hermes_test" / "plugins"
+        _make_plugin_dir(
+            plugins_dir,
+            "observer_plugin",
+            register_body=(
+                "class Obs:\n"
+                "        def __init__(self):\n"
+                "            self.events = []\n"
+                "        def on_event(self, event_type, payload):\n"
+                "            self.events.append((event_type, payload))\n"
+                "    ctx.register_observer(Obs())"
+            ),
+        )
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes_test"))
+
+        mgr = PluginManager()
+        mgr.discover_and_load()
+
+        observers = get_observer_manager().observers()
+        assert len(observers) == 1
+        get_observer_manager().emit("trace_start", trace_id="trace_1")
+        assert observers[0].events == [("trace_start", {"trace_id": "trace_1"})]
+        get_observer_manager().clear()
 
     def test_hook_exception_does_not_propagate(self, tmp_path, monkeypatch):
         """A hook callback that raises does NOT crash the caller."""
